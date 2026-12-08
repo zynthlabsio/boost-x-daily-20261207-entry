@@ -1,125 +1,149 @@
-// main.ts — offline checker for the boost-x-daily-20261207-2000 entry.
+// Boost X daily checker, written for the make.fun entry in this folder.
 //
-// Reads POSTS.json from the repository root, checks every listed address is
-// a well-formed X status URL, prints a short deterministic summary, and
-// copies POSTS.json into the output directory the harness hands it (the
-// bot directory is a read-only mount and is never written to).
-// Node 22, standard library only, no network access.
-//
-// Exit 0 when POSTS.json exists, parses, and holds a list of 0-4 valid
-// post addresses. Exit 1 with a plain error message otherwise.
+// The idea is deliberately small and fully offline: a sibling file named
+// POSTS.json lists a handful of our own posts on X, and this program is the
+// gatekeeper for that list. It confirms the file is well formed, checks
+// every entry against the shape of a genuine X status link, rejects
+// repeats of the same status, and only then publishes a copy of the list
+// into the output directory the runner points us at. A short line is
+// printed for each accepted post, followed by a one-line tally, so a log
+// reader can see at a glance what was accepted and how many there were.
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, chmodSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REPO_ROOT = dirname(fileURLToPath(import.meta.url));
-const POSTS_FILE = join(REPO_ROOT, "POSTS.json");
-const MAX_POSTS = 4;
+// A status link, once any query string or fragment has been cut away,
+// has one of two shapes:
+//   /some_handle/status/1234567890
+//   /i/web/status/1234567890
+// The host may be x.com or the older twitter.com, optionally carrying a
+// www. or mobile. subdomain, and the scheme must be https. Handles are
+// made of letters, digits and underscores. The capture groups hold the
+// numeric status id from whichever of the two shapes matched.
+const STATUS_LINK =
+  /^https:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/(?:[A-Za-z0-9_]+\/status\/(\d+)|i\/web\/status\/(\d+))$/;
 
-// An X status address, as the bounty reads it: x.com or twitter.com, with
-// an optional www. / mobile. prefix, /<handle>/status/<digits> or
-// /i/web/status/<digits>. A query string or fragment after the id is read
-// past, so it is stripped before matching.
-const STATUS_PATTERN =
-  /^https:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com)\/(?:i\/web\/status\/\d+|[A-Za-z0-9_]+\/status\/\d+)$/;
-
-interface CheckedPost {
-  url: string;
-  id: string;
-  valid: boolean;
-  reason: string;
+// Pull the status id out of a raw entry, or explain why there is none.
+// Query strings and fragments say nothing about which status a link
+// points at, so they are removed before the pattern is applied.
+function statusIdOf(raw: string): { id: string } | { reason: string } {
+  const cutAt = raw.search(/[?#]/);
+  const clean = cutAt === -1 ? raw : raw.slice(0, cutAt);
+  const hit = STATUS_LINK.exec(clean);
+  if (!hit) {
+    return { reason: "not an https status link on x.com or twitter.com" };
+  }
+  return { id: hit[1] ?? hit[2] };
 }
 
-function readPosts(): unknown {
-  if (!existsSync(POSTS_FILE)) {
-    throw new Error(`POSTS.json not found at ${POSTS_FILE}`);
-  }
-  const raw = readFileSync(POSTS_FILE, "utf8");
-  let parsed: unknown;
+// The list lives right next to this script, wherever the script itself
+// has been placed, so resolve it from our own module location rather
+// than from whatever directory the caller happens to be standing in.
+const here = dirname(fileURLToPath(import.meta.url));
+const listPath = join(here, "POSTS.json");
+
+// Load the raw text and turn it into parsed data. Both steps can fail —
+// the file may simply not be there, and its contents may not be JSON —
+// so each is wrapped and reported in the plain "error: ..." style the
+// rest of the program uses for every failure.
+function loadList(): unknown {
+  let text: string;
   try {
-    parsed = JSON.parse(raw);
+    text = readFileSync(listPath, "utf8");
+  } catch {
+    throw new Error(`cannot read POSTS.json at ${listPath}`);
+  }
+  try {
+    return JSON.parse(text);
   } catch {
     throw new Error("POSTS.json is not valid JSON");
   }
-  return parsed;
 }
 
-function extractId(url: string): string | null {
-  const clean = url.split(/[?#]/, 1)[0];
-  if (!STATUS_PATTERN.test(clean)) return null;
-  const match = clean.match(/\/status\/(\d+)$/);
-  return match ? match[1] : null;
-}
-
-function checkPosts(posts: unknown): CheckedPost[] {
-  if (!posts || typeof posts !== "object" || !Array.isArray((posts as { posts?: unknown }).posts)) {
-    throw new Error('POSTS.json must be an object of the form {"posts": [...]}');
+// Check the parsed value against the expected envelope: an object with
+// a "posts" array holding no more than four entries, all of them
+// strings. Anything else is rejected with a message naming the problem.
+function entriesOf(data: unknown): string[] {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    throw new Error('POSTS.json must be an object like {"posts": [...]}');
   }
-  const list = (posts as { posts: unknown[] }).posts;
-  if (list.length > MAX_POSTS) {
-    throw new Error(`POSTS.json lists ${list.length} posts; at most ${MAX_POSTS} are allowed`);
+  const posts = (data as { posts?: unknown }).posts;
+  if (!Array.isArray(posts)) {
+    throw new Error('POSTS.json must carry a "posts" array');
   }
-  const seen = new Set<string>();
-  return list.map((entry) => {
+  if (posts.length > 4) {
+    throw new Error(`POSTS.json lists ${posts.length} posts, more than the 4 allowed`);
+  }
+  for (const entry of posts) {
     if (typeof entry !== "string") {
-      throw new Error("every entry in POSTS.json posts must be a string URL");
-    }
-    const id = extractId(entry);
-    const duplicate = id !== null && seen.has(id);
-    if (id !== null) seen.add(id);
-    const reason = id === null ? "not an X status URL" : duplicate ? "duplicate post id" : "";
-    return { url: entry, id: id ?? "", valid: id !== null && !duplicate, reason };
-  });
-}
-
-function copyPosts(): void {
-  // Copy into the output directory only. The bot directory the harness
-  // hands us (MAKEFUN_BOT_DIR) is the read-only mount of this repository:
-  // writing into it fails, so it is never a copy target.
-  const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-  mkdirSync(outputDir, { recursive: true });
-  const target = join(outputDir, "POSTS.json");
-  copyFileSync(POSTS_FILE, target);
-  // copyFileSync preserves the source mode; in the grader the source is
-  // mode 0444, so make the copy plainly readable/writable as 0644.
-  chmodSync(target, 0o644);
-}
-
-// Print one deterministic line per post plus a totals line, so two runs
-// over the same POSTS.json print byte-identical output.
-function printSummary(checked: CheckedPost[]): void {
-  for (const post of checked) {
-    if (post.valid) {
-      console.log(`post ${post.id}: valid`);
-    } else {
-      console.log(`post ${post.url}: invalid (${post.reason})`);
+      throw new Error("every entry in POSTS.json must be a string");
     }
   }
-  const validCount = checked.filter((post) => post.valid).length;
-  console.log(`posts: ${checked.length} (${validCount} valid)`);
+  return posts as string[];
 }
 
-function main(): number {
-  let checked: CheckedPost[];
-  try {
-    checked = checkPosts(readPosts());
-  } catch (error) {
-    console.error(`error: ${error instanceof Error ? error.message : String(error)}`);
-    return 1;
+// Walk the entries in order, printing one line for each. A good entry
+// earns a "valid" line carrying its numeric id; a bad one earns an
+// "invalid" line carrying the original text and the reason, and stops
+// the run. Ids already seen are remembered, so a second link to the
+// same status — even under a different handle or host spelling — counts
+// as a duplicate and fails the same way.
+function checkEntries(entries: string[]): number {
+  const seen = new Set<string>();
+  let valid = 0;
+  for (const entry of entries) {
+    const outcome = statusIdOf(entry);
+    if ("reason" in outcome) {
+      console.log(`post ${entry}: invalid (${outcome.reason})`);
+      throw new Error(`invalid post ${entry}: ${outcome.reason}`);
+    }
+    if (seen.has(outcome.id)) {
+      const reason = `duplicate status id ${outcome.id}`;
+      console.log(`post ${entry}: invalid (${reason})`);
+      throw new Error(`invalid post ${entry}: ${reason}`);
+    }
+    seen.add(outcome.id);
+    valid += 1;
+    console.log(`post ${outcome.id}: valid`);
   }
-  if (checked.some((post) => !post.valid)) {
-    console.error("error: POSTS.json holds an invalid or duplicated post address");
-    return 1;
-  }
-  try {
-    copyPosts();
-  } catch (error) {
-    console.error(`error: could not copy POSTS.json: ${error instanceof Error ? error.message : String(error)}`);
-    return 1;
-  }
-  printSummary(checked);
-  return 0;
+  return valid;
 }
 
-process.exitCode = main();
+// Publish the accepted list. The destination folder comes from the
+// MAKEFUN_OUTPUT_DIR environment variable and falls back to /output;
+// it is created when missing. The source file may be marked read-only,
+// and a plain copy would inherit that, so the copy is explicitly given
+// mode 0644 afterwards to leave it readable and writable as expected.
+function publishList(): void {
+  const targetDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
+  const target = join(targetDir, "POSTS.json");
+  try {
+    mkdirSync(targetDir, { recursive: true });
+    copyFileSync(listPath, target);
+    chmodSync(target, 0o644);
+  } catch {
+    throw new Error(`could not copy POSTS.json into ${targetDir}`);
+  }
+}
+
+// Main flow: load, shape-check, link-check, publish, tally. The tally
+// line is printed only after the copy has succeeded, so seeing it means
+// the whole run worked. Any thrown problem lands in the catch block,
+// which reports it on stderr in the plain error style and exits 1;
+// a clean run falls through to exit code 0.
+function run(): number {
+  try {
+    const entries = entriesOf(loadList());
+    const valid = checkEntries(entries);
+    publishList();
+    console.log(`posts: ${entries.length} (${valid} valid)`);
+    return 0;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`error: ${message}`);
+    return 1;
+  }
+}
+
+process.exitCode = run();
